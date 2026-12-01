@@ -60,3 +60,10 @@ _*.txt
 # 运行时产生的对话记录与训练产物
 data/r1_sessions/
 data/lora_r1/
+
+# 备份与大文件
+*.bak
+*.pre_cl
+models/
+*.bin
+
