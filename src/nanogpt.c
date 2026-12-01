@@ -22,7 +22,10 @@
 #include <time.h>    /* time，用于随机种子与耗时统计 */
 #include <stdint.h>  /* int32_t，权重文件头固定用 32 位整数，保证跨平台一致 */
 #ifdef _WIN32
-#include <windows.h> /* SetConsoleOutputCP，让中文日志在 Windows 控制台正常显示 */
+#include <windows.h>
+#ifdef USE_CL
+#include "cl_gemm.h"   /* 集成显卡矩阵乘法后端 */
+#endif /* SetConsoleOutputCP，让中文日志在 Windows 控制台正常显示 */
 #endif
 
 /* ------------------------------ 超参数 ----------------------------------
@@ -105,6 +108,9 @@ static float nrand(void) {
  * 注意都是 "+=" 而不是 "="：反向传播里同一个缓冲区会被多条路径累加。 */
 #define PARFOR _Pragma("omp parallel for")  /* 预留的并行编译指示宏 */
 static void mm_nn(const float *A, const float *Bm, float *C, int M, int K, int N) {
+#ifdef USE_CL
+    if (cl_gemm(A, Bm, C, M, K, N, 0, 0, 1)) return;   /* 显卡可用就直接算完返回 */
+#endif
     /* C[M,N] += A[M,K] @ B[K,N]：前向传播的主运算 */
 #ifdef _OPENMP
 #pragma omp parallel for
@@ -120,6 +126,9 @@ static void mm_nn(const float *A, const float *Bm, float *C, int M, int K, int N
     }
 }
 static void mm_nt(const float *A, const float *Bm, float *C, int M, int K, int N) {
+#ifdef USE_CL
+    if (cl_gemm(A, Bm, C, M, K, N, 0, 1, 1)) return;   /* 显卡可用就直接算完返回 */
+#endif
     /* C[M,N] += A[M,K] @ B[N,K]^T：B 按输出维优先存放，常用于反传求 dx */
 #ifdef _OPENMP
 #pragma omp parallel for
@@ -136,6 +145,9 @@ static void mm_nt(const float *A, const float *Bm, float *C, int M, int K, int N
     }
 }
 static void mm_tn(const float *A, const float *Bm, float *C, int M, int K, int N) {
+#ifdef USE_CL
+    if (cl_gemm(A, Bm, C, K, M, N, 1, 0, 1)) return;   /* 显卡可用就直接算完返回 */
+#endif
     /* C[K,N] += A[M,K]^T @ B[M,N]：外层权重梯度 dW 的计算方式，不并行避免写冲突 */
     for (int i = 0; i < M; i++) {                 /* 逐行 */
         const float *arow = A + (size_t)i * K;    /* 当前输入行（对 K 求梯度时的系数） */
@@ -739,7 +751,7 @@ static int load_corpus(const char *path) {
                     extra--;
                 } else if (in_q) {                 /* 题目内部：全屏蔽 */
                     for (int b = 0; b < len; b++) bmask[i + b] = 1;
-                    if (cp == '?') { in_q = 0; extra = 1; }
+                    if (cp == '?' || cp == 0xFF1F) { in_q = 0; extra = 1; }  /* 半角?和全角？都要认 */
                 }
                 if (!in_q && i + 5 < ncorpus && memcmp(corpus + i, QS, 6) == 0) {
                     for (int b = 0; b < 6; b++) bmask[i + b] = 1;  /* 「问：」本身 */
