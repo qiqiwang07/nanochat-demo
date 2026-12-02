@@ -1068,28 +1068,33 @@ static int save_weights(const char *path) {
     FILE *f = fopen(path, "wb");                   /* 二进制写，避免换行转换破坏数据 */
     if (!f) { fprintf(stderr, "无法写入: %s\n", path); return -1; }
     int32_t hdr[6] = {1, NLAYER, NEMBD, NHEAD, MLP, T};  /* 版本号 + 五个架构参数 */
-    long bytes = 0;                                /* 统计写出的字节数 */
+    long long bytes = 0;                           /* 统计写出的字节数 */
     bytes += (long)fwrite(SAVE_MAGIC, 1, 8, f);    /* 魔数，加载时用于识别文件类型 */
-    bytes += (long)fwrite(hdr, sizeof(int32_t), 6, f);  /* 架构头，加载时校验 */
+    bytes += (long long)fwrite(hdr, sizeof(int32_t), 6, f) * sizeof(int32_t);  /* 架构头，加载时校验 */
 #ifdef CHARLEVEL
-    bytes += (long)fwrite(vocab_cp, sizeof(int), VOCAB, f);  /* 字符级：存码点表 */
+    bytes += (long long)fwrite(vocab_cp, sizeof(int), VOCAB, f) * sizeof(int);  /* 字符级：存码点表 */
 #else
     bytes += (long)fwrite(vocab, 1, VOCAB, f);     /* 字节级：存字节表 */
 #endif
     int32_t np = nparams;                          /* 张量个数 */
-    bytes += (long)fwrite(&np, sizeof(int32_t), 1, f);
+    bytes += (long long)fwrite(&np, sizeof(int32_t), 1, f) * sizeof(int32_t);
     for (int i = 0; i < nparams; i++) {            /* 逐个张量写 */
         char name[32];                             /* 定长名字，便于二进制读写 */
         memset(name, 0, sizeof name);              /* 先清零，保证尾部是 0 不是脏数据 */
         strncpy(name, params[i].name, 31);         /* 最多 31 字节，留一位给结尾 0 */
         int32_t n = params[i].n;                   /* 元素数 */
         bytes += (long)fwrite(name, 1, 32, f);     /* 名字 */
-        bytes += (long)fwrite(&n, sizeof(int32_t), 1, f);  /* 长度 */
-        bytes += (long)fwrite(params[i].p, sizeof(float), n, f);  /* 权重 */
-        bytes += (long)fwrite(params[i].m, sizeof(float), n, f);  /* 一阶动量 */
-        bytes += (long)fwrite(params[i].v, sizeof(float), n, f);  /* 二阶动量 */
+        bytes += (long long)fwrite(&n, sizeof(int32_t), 1, f) * sizeof(int32_t);  /* 长度 */
+        bytes += (long long)fwrite(params[i].p, sizeof(float), n, f) * sizeof(float);  /* 权重 */
+        bytes += (long long)fwrite(params[i].m, sizeof(float), n, f) * sizeof(float);  /* 一阶动量 */
+        bytes += (long long)fwrite(params[i].v, sizeof(float), n, f) * sizeof(float);  /* 二阶动量 */
     }
-    fclose(f);                                     /* 关闭并刷盘 */
+    int write_failed = ferror(f);
+    if (fclose(f) != 0) write_failed = 1;
+    if (write_failed) {
+        fprintf(stderr, "写入权重失败: %s\n", path);
+        return -1;
+    }
     printf("权重已保存: %s (%.2f MB，含 AdamW 动量)\n", path, bytes / 1e6);  /* 报告大小 */
     return 0;                                      /* 成功 */
 }

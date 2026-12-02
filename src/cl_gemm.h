@@ -40,7 +40,7 @@ typedef long long cl_context_properties;
 #define CL_TRUE 1
 #define CL_DEVICE_TYPE_GPU 4
 
-#define CL_NF 14
+#define CL_NF 15
 static void *clF[CL_NF];
 static int cl_ok = -1;
 static cl_context cl_ctx;
@@ -53,7 +53,7 @@ static const char *CL_FN[CL_NF] = {
     "clGetPlatformIDs", "clGetDeviceIDs", "clCreateContext", "clCreateCommandQueue",
     "clCreateProgramWithSource", "clBuildProgram", "clGetProgramBuildInfo", "clCreateKernel",
     "clCreateBuffer", "clSetKernelArg", "clEnqueueNDRangeKernel", "clEnqueueWriteBuffer",
-    "clEnqueueReadBuffer", "clFinish"};
+    "clEnqueueReadBuffer", "clFinish", "clReleaseMemObject"};
 
 /* 内核：C[M,N] (+)= opA(A)[M,K] @ opB(B)[K,N]
  * tA=1 表示 A 以 [K][M] 存放（转置读）；tB=1 表示 B 以 [N][K] 存放 */
@@ -127,9 +127,11 @@ static int cl_init(void) {
     if (!cl_ctx) return 0;
     cl_q = ((cl_command_queue (*)(cl_context, cl_device_id, cl_bitfield, cl_int *))clF[3])
         (cl_ctx, dev[0], 0, &err);
+    if (!cl_q || err != 0) return 0;
     cl_program prog =
         ((cl_program (*)(cl_context, cl_uint, const char **, const size_t *, cl_int *))clF[4])
             (cl_ctx, 1, &CL_SRC, NULL, &err);
+    if (!prog || err != 0) return 0;
     if (((cl_int (*)(cl_program, cl_uint, const cl_device_id *, const char *, void *, void *))clF[5])
             (prog, 1, dev, "-cl-fast-relaxed-math -cl-mad-enable", NULL, NULL) != 0)
         return 0;
@@ -145,8 +147,14 @@ static int cl_ready(void) { return cl_init(); }
 static cl_mem cl_buf(cl_mem *buf, size_t *cap, size_t need) {
     cl_int err = 0;
     if (*buf && *cap >= need) return *buf;
-    *buf = ((cl_mem (*)(cl_context, cl_bitfield, size_t, void *, cl_int *))clF[8])
+    cl_mem next = ((cl_mem (*)(cl_context, cl_bitfield, size_t, void *, cl_int *))clF[8])
         (cl_ctx, CL_MEM_READ_WRITE, need, NULL, &err);
+    if (!next || err != 0) return NULL;
+    if (*buf && ((cl_int (*)(cl_mem))clF[14])(*buf) != 0) {
+        ((cl_int (*)(cl_mem))clF[14])(next);
+        return NULL;
+    }
+    *buf = next;
     *cap = need;
     return *buf;
 }
@@ -163,23 +171,28 @@ static int cl_gemm(const float *A, const float *B, float *C, int M, int K, int N
     cl_mem dC = cl_buf(&cl_bC, &cl_cC, szC);
     if (!dA || !dB || !dC) return 0;
 
-    ((cl_int (*)(cl_command_queue, cl_mem, cl_int, size_t, size_t, const void *, cl_uint,
-                 const void *, void *))clF[11])(cl_q, dA, CL_TRUE, 0, szA, A, 0, NULL, NULL);
-    ((cl_int (*)(cl_command_queue, cl_mem, cl_int, size_t, size_t, const void *, cl_uint,
-                 const void *, void *))clF[11])(cl_q, dB, CL_TRUE, 0, szB, B, 0, NULL, NULL);
+    if (((cl_int (*)(cl_command_queue, cl_mem, cl_int, size_t, size_t, const void *, cl_uint,
+                 const void *, void *))clF[11])(cl_q, dA, CL_TRUE, 0, szA, A, 0, NULL, NULL) != 0)
+        return 0;
+    if (((cl_int (*)(cl_command_queue, cl_mem, cl_int, size_t, size_t, const void *, cl_uint,
+                 const void *, void *))clF[11])(cl_q, dB, CL_TRUE, 0, szB, B, 0, NULL, NULL) != 0)
+        return 0;
     if (accum)                                   /* 累加模式：C 的旧值也要传上去 */
-        ((cl_int (*)(cl_command_queue, cl_mem, cl_int, size_t, size_t, const void *, cl_uint,
-                     const void *, void *))clF[11])(cl_q, dC, CL_TRUE, 0, szC, C, 0, NULL, NULL);
+        if (((cl_int (*)(cl_command_queue, cl_mem, cl_int, size_t, size_t, const void *, cl_uint,
+                     const void *, void *))clF[11])(cl_q, dC, CL_TRUE, 0, szC, C, 0, NULL, NULL) != 0)
+            return 0;
 
-    ((cl_int (*)(cl_kernel, cl_uint, size_t, const void *))clF[9])(cl_k, 0, sizeof(cl_mem), &dA);
-    ((cl_int (*)(cl_kernel, cl_uint, size_t, const void *))clF[9])(cl_k, 1, sizeof(cl_mem), &dB);
-    ((cl_int (*)(cl_kernel, cl_uint, size_t, const void *))clF[9])(cl_k, 2, sizeof(cl_mem), &dC);
-    ((cl_int (*)(cl_kernel, cl_uint, size_t, const void *))clF[9])(cl_k, 3, sizeof(int), &M);
-    ((cl_int (*)(cl_kernel, cl_uint, size_t, const void *))clF[9])(cl_k, 4, sizeof(int), &N);
-    ((cl_int (*)(cl_kernel, cl_uint, size_t, const void *))clF[9])(cl_k, 5, sizeof(int), &K);
-    ((cl_int (*)(cl_kernel, cl_uint, size_t, const void *))clF[9])(cl_k, 6, sizeof(int), &tA);
-    ((cl_int (*)(cl_kernel, cl_uint, size_t, const void *))clF[9])(cl_k, 7, sizeof(int), &tB);
-    ((cl_int (*)(cl_kernel, cl_uint, size_t, const void *))clF[9])(cl_k, 8, sizeof(int), &accum);
+    cl_int (*set_arg)(cl_kernel, cl_uint, size_t, const void *) =
+        (cl_int (*)(cl_kernel, cl_uint, size_t, const void *))clF[9];
+    if (set_arg(cl_k, 0, sizeof(cl_mem), &dA) ||
+        set_arg(cl_k, 1, sizeof(cl_mem), &dB) ||
+        set_arg(cl_k, 2, sizeof(cl_mem), &dC) ||
+        set_arg(cl_k, 3, sizeof(int), &M) ||
+        set_arg(cl_k, 4, sizeof(int), &N) ||
+        set_arg(cl_k, 5, sizeof(int), &K) ||
+        set_arg(cl_k, 6, sizeof(int), &tA) ||
+        set_arg(cl_k, 7, sizeof(int), &tB) ||
+        set_arg(cl_k, 8, sizeof(int), &accum)) return 0;
 
     size_t gsz[2] = {(size_t)((N + 63) / 64) * 16, (size_t)((M + 63) / 64) * 16};
     size_t lsz[2] = {16, 16};
@@ -187,9 +200,10 @@ static int cl_gemm(const float *A, const float *B, float *C, int M, int K, int N
                              const size_t *, const size_t *, cl_uint, const void *, void *))clF[10])
         (cl_q, cl_k, 2, NULL, gsz, lsz, 0, NULL, NULL);
     if (e2 != 0) return 0;
-    ((cl_int (*)(cl_command_queue))clF[13])(cl_q);
-    ((cl_int (*)(cl_command_queue, cl_mem, cl_int, size_t, size_t, void *, cl_uint,
-                 const void *, void *))clF[12])(cl_q, dC, CL_TRUE, 0, szC, C, 0, NULL, NULL);
+    if (((cl_int (*)(cl_command_queue))clF[13])(cl_q) != 0) return 0;
+    if (((cl_int (*)(cl_command_queue, cl_mem, cl_int, size_t, size_t, void *, cl_uint,
+                 const void *, void *))clF[12])(cl_q, dC, CL_TRUE, 0, szC, C, 0, NULL, NULL) != 0)
+        return 0;
     return 1;
 }
 
