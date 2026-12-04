@@ -1,16 +1,17 @@
 # ===== 大文件与第三方内容：不进版本库 =====
 # 模型权重（GB 级，单独备份）
 *.gguf
-*.bin
 *.safetensors
 *.ckpt
+*.bin
+# 说明：*.bin 是大权重，放第二批
 
 # 第三方书籍与代码（体积大、非本项目代码）
 LAwPY/
 elements of math/
 llama.cpp/
 
-# 训练数据（几十到上百 MB）
+# 训练数据
 data/*.parquet
 data/*.csv
 data/*.json
@@ -46,7 +47,6 @@ __pycache__/
 .ipynb_checkpoints/
 
 # 编辑器与系统
-.vscode/
 .idea/
 .DS_Store
 Thumbs.db
@@ -55,15 +55,10 @@ desktop.ini
 # 临时文件
 *.tmp
 *.bak
+*.pre_cl
 _*.txt
 
 # 运行时产生的对话记录与训练产物
 data/r1_sessions/
 data/lora_r1/
-
-# 备份与大文件
-*.bak
-*.pre_cl
 models/
-*.bin
-

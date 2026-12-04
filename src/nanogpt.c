@@ -741,17 +741,14 @@ static int load_corpus(const char *path) {
         for (; k < VOCAB; k++) { vocab_cp[k] = 0xFFFD; }   /* 剩余槽位占位 */
         int *tok = (int *)malloc(sizeof(int) * (size_t)(ncp + 1));  /* 预分配 token 数组 */
         unsigned char *bmask = (unsigned char *)calloc((size_t)ncorpus + 1, 1);  /* 逐字节的题目屏蔽表 */
-        {   /* 扫一遍原文，把「问：…?」整段标成屏蔽，包括后随的换行 */
+        {   /* 将「问：」所在行屏蔽，避免无问号的提问吞掉后续答案。 */
             const char *QS = "\xE9\x97\xAE\xEF\xBC\x9A";  /* UTF-8 的「问：」 */
-            int in_q = 0, extra = 0;               /* in_q=在题目里；extra=再接一个字符（换行） */
+            int in_q = 0;
             for (long i = 0; i < ncorpus; ) {
                 int len; int cp = u8_get(corpus + i, &len);
-                if (extra > 0) {                   /* 题目结束后的换行也屏蔽 */
+                if (in_q) {
                     for (int b = 0; b < len; b++) bmask[i + b] = 1;
-                    extra--;
-                } else if (in_q) {                 /* 题目内部：全屏蔽 */
-                    for (int b = 0; b < len; b++) bmask[i + b] = 1;
-                    if (cp == '?' || cp == 0xFF1F) { in_q = 0; extra = 1; }  /* 半角?和全角？都要认 */
+                    if (cp == '\n') in_q = 0;
                 }
                 if (!in_q && i + 5 < ncorpus && memcmp(corpus + i, QS, 6) == 0) {
                     for (int b = 0; b < 6; b++) bmask[i + b] = 1;  /* 「问：」本身 */
@@ -1012,14 +1009,15 @@ static int gradcheck(void) {
 }
 
 static const char *g_ckpt_path = NULL;   /* 训练中途定期保存的路径 */
+static float g_lr_scale = 1.0f;
 static int save_weights(const char *path);  /* 前向声明：train 里要先用到 */
 
 /* ------------------------------ 训练 ------------------------------------ */
 static void train(int steps) {
     /* 主训练循环：采样 → 前向 → 损失 → 反向 → AdamW 更新 */
     printf("\n=== 训练 %d 步 ===\n", steps);
-    printf("配置: %d 层 | 宽度 %d | %d 头 | 上下文 %d | batch %d | 每步 %d token\n\n",
-           NLAYER, NEMBD, NHEAD, T, B, B * T);     /* 打印配置，便于复现实验 */
+    printf("配置: %d 层 | 宽度 %d | %d 头 | 上下文 %d | batch %d | 每步 %d token | 学习率倍率 %.3f\n\n",
+           NLAYER, NEMBD, NHEAD, T, B, B * T, g_lr_scale);  /* 打印配置，便于复现实验 */
     clock_t t0 = clock();                          /* 计时起点 */
     float best_val = 1e9f;                         /* 记录最好的验证损失 */
     int warm = steps / 10 + 1;                     /* 预热步数：总步数的 10%，至少 1 步 */
@@ -1035,12 +1033,12 @@ static void train(int steps) {
         float loss = loss_and_grad();              /* 算损失 */
         zero_grads();                              /* 梯度清零（必须在 backward 之前） */
         backward();                                /* 反向传播，梯度累加到各参数 */
-        adamw_step(lr, step);                      /* 更新参数 */
+        adamw_step(lr * g_lr_scale, step);         /* 续训时可用较低学习率保护已有能力 */
 
         if (step == 1 || step % 50 == 0) {         /* 定期打印进度 */
             double secs = (double)(clock() - t0) / CLOCKS_PER_SEC;  /* 已耗时 */
             printf("step %5d/%d | 训练 loss %.4f | lr %.2e | %6.1fs | %.0f ms/step\n",  /* 一行概览 */
-                   step, steps, loss, lr, secs, secs * 1000.0 / step);  /* 参数与速率 */
+                   step, steps, loss, lr * g_lr_scale, secs, secs * 1000.0 / step);  /* 参数与速率 */
             fflush(stdout);                        /* 立即刷出，方便边训边看 */
         }
         if (step % 500 == 0 && g_ckpt_path) {      /* 定期存检查点，避免训练中断白跑 */
@@ -1149,6 +1147,35 @@ static int load_weights(const char *path) {
     return 0;                                      /* 成功 */
 }
 
+static int reencode_corpus_with_loaded_vocab(void) {
+#ifdef CHARLEVEL
+    const unsigned char *p = corpus;
+    int next_slot = 0, added = 0;
+    for (long i = 0; i < ncorpus; i++) {
+        int len;
+        int cp = u8_get(p, &len);
+        int id = char_id(cp);
+        if (vocab_cp[id] != cp) {
+            while (next_slot < VOCAB && vocab_cp[next_slot] != 0xFFFD) next_slot++;
+            if (cp == 0xFFFD || next_slot == VOCAB) {
+                fprintf(stderr, "续训词表没有空位，无法编码字符 U+%04X\n", cp);
+                return -1;
+            }
+            id = next_slot++;
+            vocab_cp[id] = cp;
+            cmap_put(cp, id);
+            added++;
+        }
+        tokens[i] = id;
+        p += len;
+    }
+    fprintf(stderr, "续训沿用权重词表，新增 %d 个字符\n", added);
+#else
+    for (long i = 0; i < ncorpus; i++) tokens[i] = byte2id[corpus[i]];
+#endif
+    return 0;
+}
+
 /* ------------------------------ 对话模式 -------------------------------- */
 /* ====================== 对话模式（新增注释版） ====================== */
 static int ctx_append(int *ctx, int n, const char *s) {
@@ -1223,16 +1250,16 @@ static void chat_mode(const char *once) {
             if (!strcmp(line, "clear")) { n = 0; printf("[对话已清空]\n"); continue; }  /* 清空上下文 */
             if (!line[0]) continue;                /* 空行忽略 */
         }
-        n = ctx_append(ctx, n, "### User: ");      /* 按训练语料的固定格式拼接 */
+        n = ctx_append(ctx, n, "问：");
         n = ctx_append(ctx, n, line);              /* 用户问题 */
-        n = ctx_append(ctx, n, "\n### Assistant:");  /* 提示模型该它说了 */
+        n = ctx_append(ctx, n, "\n答：");
         if (n > 6000) {                              /* 太长了就只留最近一段 */
             int keep = 3000;                       /* 保留最近 3000 个 token */
             memmove(ctx, ctx + (n - keep), (size_t)keep * sizeof(int));  /* 前移覆盖旧内容 */
             n = keep;                              /* 更新长度 */
         }
         printf("AI:");                             /* 提示符 */
-        chat_generate(ctx, &n, 300, "\n###");      /* 生成回答，遇到下一个 ### 就停 */
+        chat_generate(ctx, &n, 300, "\n问：");     /* 遇到下一条问题时停止 */
         printf("\n");                              /* 换行 */
         n = ctx_append(ctx, n, "\n");              /* 回答后补一个换行，为下一轮做准备 */
         if (once) break;                           /* 一次性模式只答一次 */
@@ -1898,13 +1925,21 @@ int main(int argc, char **argv) {
     }
 
     if (strcmp(mode, "resume") == 0) {
-        /* resume <corpus> <weights.bin> <steps> [out.bin] */
+        /* resume <corpus> <weights.bin> <steps> [out.bin] [batch] [lr_scale] */
         if (argc < 5) {                            /* 需要步数 */
             fprintf(stderr, "用法: nanogpt resume <corpus.txt> <权重.bin> <步数> [输出.bin]\n");
             return 1;
         }
         if (load_weights(argv[3]) != 0) return 1;  /* 断点续训必须能加载 */
+        if (reencode_corpus_with_loaded_vocab() != 0) return 1;
         if (argc > 6) { B = atoi(argv[6]); if (B < 1) B = 1; BT = B * T; }  /* 可选 batch */
+        if (argc > 7) {
+            g_lr_scale = (float)atof(argv[7]);
+            if (g_lr_scale <= 0.0f || g_lr_scale > 1.0f) {
+                fprintf(stderr, "学习率倍率必须在 (0, 1] 范围内\n");
+                return 1;
+            }
+        }
         if (argc > 5) g_ckpt_path = argv[5];       /* 有输出路径就每 500 步存一次 */
         train(atoi(argv[4]));                      /* 继续训练指定步数 */
         generate("\nThe ", 400);                   /* 训练后立刻生成一段，检查效果 */
